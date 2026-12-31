@@ -57,7 +57,79 @@ RE_ZONE = re.compile(
     re.IGNORECASE | re.DOTALL
 )
 
+# Page: status_zones (newer firmware, e.g. SPC4300 v3.15)
+# On newer firmware the input state is a *visible* column instead of an HTML
+# comment, and the zone type / input / status strings are localised (not
+# English). Columns: zone (id+name) | area (id+name) | type | EOL value |
+# input | status | log | action.
+RE_ZONE_VISIBLE = re.compile(
+    r"<TR\s+HEIGHT=20>\s*"
+    # (1) zone id, (2) zone name
+    r"<TD\s+ALIGN=\"center\">\s*(\d+)\s+([^<]+?)\s*</TD>\s*"
+    # (3) area id, (4) area name
+    r"<TD\s+ALIGN=\"center\">\s*(\d+)\s+([^<]+?)\s*</TD>\s*"
+    # (5) zone type (localised)
+    r"<TD\s+ALIGN=\"center\">\s*([^<]+?)\s*</TD>\s*"
+    # EOL value (ignored)
+    r"<TD\s+ALIGN=\"center\">.*?</TD>\s*"
+    # (6) input (localised)
+    r"<TD\s+ALIGN=\"center\">\s*<font[^>]*>\s*(?:<b>)?\s*([^<]+?)\s*(?:</b>)?\s*</font>\s*</TD>\s*"
+    # (7) status (localised)
+    r"<TD\s+ALIGN=\"center\">\s*<font[^>]*>\s*(?:<b>)?\s*([^<]+?)\s*(?:</b>)?\s*</font>\s*</TD>",
+    re.IGNORECASE | re.DOTALL
+)
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _map_zone_type(raw):
+    """Map a localised zone type to the canonical English value expected by
+    binary_sensor.ACTUATED_NAME / ACTUATED_DEVCLASS. Unknown values are passed
+    through unchanged, so English firmware keeps working."""
+    r = raw.strip().lower()
+    # German
+    if "verz\u00f6g" in r or "verzoeg" in r or "ein/aus" in r or "ausgang" in r:
+        return "entry/exit"
+    if "feuer" in r or "brand" in r or "rauch" in r:
+        return "fire"
+    if ("wasser" in r or "hitze" in r or "technisch" in r or "\u00fcberfall" in r
+            or "ueberfall" in r or "ausfall" in r):
+        return "technical"
+    if "einbruch" in r or "bewegung" in r:
+        return "alarm"
+    return r
+
+
+def _map_input(raw):
+    """Map a localised input state to one of the canonical values in
+    sensor.SPCZoneInput._attr_options (closed/open/short/discon/offline)."""
+    r = raw.strip().lower()
+    if "offen" in r or "open" in r:
+        return "open"
+    if "geschloss" in r or "closed" in r:
+        return "closed"
+    if "kurz" in r or "short" in r:
+        return "short"
+    if "unterbrech" in r or "discon" in r or "leitungsbruch" in r:
+        return "discon"
+    return "offline"
+
+
+def _map_status(raw_status, input_state):
+    """Map a localised status column to one of the canonical values in
+    sensor.SPCZoneStatus._attr_options (normal/inhibit/tamper/actuated).
+    Newer firmware has no dedicated 'actuated' status, so an open input on an
+    otherwise-normal zone is reported as actuated (matching the English
+    firmware, where SPCZoneActuated.is_on checks status == 'actuated')."""
+    s = raw_status.strip().lower()
+    if "sabotage" in s or "tamper" in s:
+        return "tamper"
+    if ("sperr" in s or "abschalt" in s or "isolat" in s or "soak" in s
+            or "dauertest" in s or "inhibit" in s):
+        return "inhibit"
+    if input_state == "open":
+        return "actuated"
+    return "normal"
 
 
 def create_spc_session(hass, url, userid, password, verify_ssl=True):
@@ -137,7 +209,9 @@ def parse_system_summary_important_message(html):
 
 
 def parse_status_zones(html):
+    matched = False
     for m in RE_ZONE.finditer(html):
+        matched = True
         yield {
             "zone_id": int(m.group(1)),
             "zone_name": m.group(2).strip(),
@@ -150,6 +224,23 @@ def parse_status_zones(html):
             "input": m.group(6).strip().lower(),
             # Normal, Tamper, Inhibit, ...
             "status": m.group(7).strip().lower(),
+        }
+    if matched:
+        return
+
+    # Fall back to the newer-firmware layout (visible input column, localised
+    # strings). Values are mapped to the same canonical set as above so the
+    # entity platforms need no changes.
+    for m in RE_ZONE_VISIBLE.finditer(html):
+        input_state = _map_input(m.group(6))
+        yield {
+            "zone_id": int(m.group(1)),
+            "zone_name": m.group(2).strip(),
+            "area_id": int(m.group(3)),
+            "area_name": m.group(4).strip(),
+            "zone_type": _map_zone_type(m.group(5)),
+            "input": input_state,
+            "status": _map_status(m.group(7), input_state),
         }
 
 
